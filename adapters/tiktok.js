@@ -202,6 +202,7 @@ export function normalizeTiktokItem(o) {
 export function parseTiktokSearch(body) {
   const { json, text } = parseBody(body);
   if (json === null) {
+    if (!text.trim()) return { ads: [], rateLimited: false, ok: true };
     return { ads: [], rateLimited: RATE_LIMIT_TEXT.test(text), ok: false };
   }
   if (jsonRateLimited(json)) return { ads: [], rateLimited: true, ok: false };
