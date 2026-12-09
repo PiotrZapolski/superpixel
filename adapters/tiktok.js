@@ -13,6 +13,8 @@ const BASE = 'https://library.tiktok.com';
 const DAY_MS = 86400000;
 const RATE_LIMIT_STATUS = new Set([403, 421, 429]);
 const RATE_LIMIT_TEXT = /system busy|limit exceed/i;
+// TikTok's bot check: the search answers HTTP 200 with an empty body and the page shows a captcha.
+const CAPTCHA_MESSAGE = 'TikTok shows a captcha, open the link, solve it and scan again';
 const ID_KEYS = ['id', 'ad_id', 'item_id'];
 const AD_HINT_KEYS = [
   'name', 'advertiser_name', 'adv_name', 'advertiser', 'adv_biz_id', 'biz_id', 'advertiser_id',
@@ -136,6 +138,12 @@ function parseBody(body) {
     }
   }
   return { json: null, text };
+}
+
+/** True for a missing or whitespace-only response body. */
+function isBlankBody(body) {
+  if (body === null || body === undefined) return true;
+  return typeof body === 'string' && body.trim() === '';
 }
 
 /** True when a JSON response carries a rate-limit style message or code. */
@@ -354,7 +362,7 @@ export async function search(seeds, ctx) {
   const links = deepLinks(seeds);
   const state = {
     raw: new Map(), sawSearchPayload: false, anyOk: false, rateLimited: false, details: 0,
-    retriesLeft: MAX_CAPTURE_RETRIES, captureFailure: '',
+    retriesLeft: MAX_CAPTURE_RETRIES, captureFailure: '', captcha: false,
   };
   const progress = (t) => { try { ctx.progress && ctx.progress(t); } catch { /* ignore */ } };
   const log = (level, msg) => { try { ctx.log && ctx.log(level, msg); } catch { /* ignore */ } };
@@ -429,6 +437,11 @@ export async function search(seeds, ctx) {
         if (RATE_LIMIT_STATUS.has(Number(p.status))) { state.rateLimited = true; continue; }
         const r = parseTiktokSearch(p.body);
         if (r.rateLimited) { state.rateLimited = true; continue; }
+        if (!r.ok && Number(p.status) === 200 && isBlankBody(p.body)) {
+          state.captcha = true;
+          log('warn', 'TikTok search answered with an empty body (captcha shown)');
+          continue;
+        }
         if (!r.ok) {
           const len = p.body == null ? -1 : (typeof p.body === 'string' ? p.body.length : String(p.body).length);
           let up = '';
@@ -440,7 +453,7 @@ export async function search(seeds, ctx) {
         state.anyOk = true;
         for (const ad of r.ads) { if (!state.raw.has(ad.id)) count += 1; addRaw({ ...ad, viaName }); }
       }
-      if (!parsedAny && !state.rateLimited && budget > 0 && typeof ctx.captureDom === 'function') {
+      if (!parsedAny && !state.rateLimited && !state.captcha && budget > 0 && typeof ctx.captureDom === 'function') {
         budget -= 1;
         progress('Reading TikTok results from the page');
         const dom = await captureOnce('DOM search', ctx.captureDom, url, { waitMs: 8000 });
@@ -455,13 +468,14 @@ export async function search(seeds, ctx) {
     };
 
     // Planned searches with region=all first (keyword + advertiser-name searches).
+    // A captcha blocks every further search in this browser until the user solves it.
     for (const step of plan) {
       await searchOnce('all', step.q, step.queryType);
-      if (state.rateLimited || budget <= 0) break;
+      if (state.rateLimited || state.captcha || budget <= 0) break;
     }
     // Nothing at all with region=all: retry the brand keyword search per region with what is left
     // of the budget (stop after 3 empty regions in a row).
-    if (!state.rateLimited && !state.raw.size && plan.length) {
+    if (!state.rateLimited && !state.captcha && !state.raw.size && plan.length) {
       let zeroStreak = 0;
       for (const region of regions) {
         const c = await searchOnce(region, plan[0].q, plan[0].queryType);
@@ -513,6 +527,7 @@ export async function search(seeds, ctx) {
     if (confirmed) {
       return result('ok', `${ads.length} ads, ${confirmed} pointing to ${domain} (landing pages checked for ${state.details} of ${total})`, ads);
     }
+    if (state.captcha) return result('needs_user', CAPTCHA_MESSAGE, ads);
     if (state.anyOk) {
       const searched = uniq(plan.map((s) => s.q)).join(', ');
       return result('empty', `No TikTok ads point to ${domain} (searched: ${searched})`, []);

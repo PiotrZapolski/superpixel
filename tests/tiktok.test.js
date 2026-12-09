@@ -200,6 +200,25 @@ test('search() reports changed when payloads are unparseable and emits a diagnos
 
 // ---- cross-platform advertiser names (seeds.advertiserNames) ----
 
+test('search() maps an empty 200 search body (captcha) to needs_user and stops searching', async () => {
+  let captures = 0;
+  const ctx = {
+    settings: { tiktokRegions: ['DE', 'FR'], tiktokDetails: 0 },
+    async capture() {
+      captures += 1;
+      return { payloads: [{ url: 'https://library.tiktok.com/api/v1/search?region=all', status: 200, body: '' }] };
+    },
+    async captureDom() {
+      throw new Error('no DOM fallback behind a captcha');
+    },
+  };
+  const res = await search({ domain: 'decathlon.com', brand: 'Decathlon', advertiserNames: ['Decathlon SE'] }, ctx);
+  assert.equal(res.status, 'needs_user');
+  assert.match(res.message, /captcha/);
+  assert.equal(captures, 1);
+  assert.match(res.deepLinks[0].url, /library\.tiktok\.com\/ads/);
+});
+
 test('searchPlan: keyword brand, then up to 2 advertiser names and the brand as query_type 2, max 4', () => {
   assert.deepEqual(searchPlan('babylovegrowth', 'babylovegrowth', ['BLG INC', 'BLG', 'Babylovegrowth', 'Other']), [
     { q: 'babylovegrowth', queryType: 1 },
