@@ -87,6 +87,14 @@ test('parseTiktokSearch: empty list is ok, garbage is not', () => {
   assert.equal(html.rateLimited, false);
 });
 
+test('parseTiktokSearch: empty body (0 bytes) is ok with no ads', () => {
+  const r = parseTiktokSearch('');
+  assert.equal(r.ok, true);
+  assert.equal(r.rateLimited, false);
+  assert.deepEqual(r.ads, []);
+  assert.equal(parseTiktokSearch(null).ok, true);
+});
+
 test('parseTiktokDetail finds the external landing and advertiser info', () => {
   const d = parseTiktokDetail(fixture('tiktok-detail.json'));
   assert.equal(d.ok, true);
@@ -177,6 +185,20 @@ test('search() maps rate limit status without throwing', async () => {
   };
   const res = await search({ domain: 'decathlon.com', brand: 'Decathlon' }, ctx);
   assert.equal(res.status, 'rate_limited');
+});
+
+test('search() returns empty (not changed) when all search payloads are 0 bytes (HTTP 200)', async () => {
+  const logs = [];
+  const ctx = {
+    settings: { tiktokRegions: [], tiktokDetails: 0 },
+    log: (level, msg) => logs.push({ level, msg }),
+    async capture() {
+      return { payloads: [{ url: 'https://library.tiktok.com/api/v1/search?region=all', status: 200, body: '' }] };
+    },
+  };
+  const res = await search({ domain: 'sawasdeethaispa.co.nz', brand: 'Thai Massage' }, ctx);
+  assert.equal(res.status, 'empty');
+  assert.equal(logs.filter((l) => l.level === 'warn').length, 0, 'no warn for empty body');
 });
 
 test('search() reports changed when payloads are unparseable and emits a diagnostic warn', async () => {
