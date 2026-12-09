@@ -13,6 +13,11 @@ const BASE = 'https://library.tiktok.com';
 const DAY_MS = 86400000;
 const RATE_LIMIT_STATUS = new Set([403, 421, 429]);
 const RATE_LIMIT_TEXT = /system busy|limit exceed/i;
+// TikTok's bot check: the search answers HTTP 200 with an empty body (the same as "no results", #71)
+// and the page loads a captcha from verification-*.tiktok.com/captcha/get. That captcha request
+// (captured by content/hook-main.js) is the signal; an empty body alone stays "no results".
+const CAPTCHA_URL_RE = /^https:\/\/verification[a-z0-9-]*\.tiktok\.com\/captcha\/get(?:[?#]|$)/i;
+const CAPTCHA_MESSAGE = 'TikTok shows a captcha, open the link, solve it and scan again';
 const ID_KEYS = ['id', 'ad_id', 'item_id'];
 const AD_HINT_KEYS = [
   'name', 'advertiser_name', 'adv_name', 'advertiser', 'adv_biz_id', 'biz_id', 'advertiser_id',
@@ -355,7 +360,7 @@ export async function search(seeds, ctx) {
   const links = deepLinks(seeds);
   const state = {
     raw: new Map(), sawSearchPayload: false, anyOk: false, rateLimited: false, details: 0,
-    retriesLeft: MAX_CAPTURE_RETRIES, captureFailure: '',
+    retriesLeft: MAX_CAPTURE_RETRIES, captureFailure: '', captcha: false,
   };
   const progress = (t) => { try { ctx.progress && ctx.progress(t); } catch { /* ignore */ } };
   const log = (level, msg) => { try { ctx.log && ctx.log(level, msg); } catch { /* ignore */ } };
@@ -424,6 +429,7 @@ export async function search(seeds, ctx) {
       const cap = await captureOnce('Search', ctx.capture, url, { platform: 'tiktok', waitMs: 8000 });
       let parsedAny = false;
       let count = 0;
+      let found = 0;
       for (const p of cap.payloads || []) {
         if (!p || !String(p.url || '').includes('/api/v1/search')) continue;
         state.sawSearchPayload = true;
@@ -439,9 +445,15 @@ export async function search(seeds, ctx) {
         }
         parsedAny = true;
         state.anyOk = true;
+        found += r.ads.length;
         for (const ad of r.ads) { if (!state.raw.has(ad.id)) count += 1; addRaw({ ...ad, viaName }); }
       }
-      if (!parsedAny && !state.rateLimited && budget > 0 && typeof ctx.captureDom === 'function') {
+      // The page asked for a captcha and this search brought no ads: TikTok blocked it.
+      if (!found && (cap.payloads || []).some((p) => p && CAPTCHA_URL_RE.test(String(p.url || '')))) {
+        state.captcha = true;
+        log('warn', 'TikTok search blocked by a captcha');
+      }
+      if (!parsedAny && !state.rateLimited && !state.captcha && budget > 0 && typeof ctx.captureDom === 'function') {
         budget -= 1;
         progress('Reading TikTok results from the page');
         const dom = await captureOnce('DOM search', ctx.captureDom, url, { waitMs: 8000 });
@@ -456,13 +468,14 @@ export async function search(seeds, ctx) {
     };
 
     // Planned searches with region=all first (keyword + advertiser-name searches).
+    // A captcha blocks every further search in this browser until the user solves it.
     for (const step of plan) {
       await searchOnce('all', step.q, step.queryType);
-      if (state.rateLimited || budget <= 0) break;
+      if (state.rateLimited || state.captcha || budget <= 0) break;
     }
     // Nothing at all with region=all: retry the brand keyword search per region with what is left
     // of the budget (stop after 3 empty regions in a row).
-    if (!state.rateLimited && !state.raw.size && plan.length) {
+    if (!state.rateLimited && !state.captcha && !state.raw.size && plan.length) {
       let zeroStreak = 0;
       for (const region of regions) {
         const c = await searchOnce(region, plan[0].q, plan[0].queryType);
@@ -514,6 +527,7 @@ export async function search(seeds, ctx) {
     if (confirmed) {
       return result('ok', `${ads.length} ads, ${confirmed} pointing to ${domain} (landing pages checked for ${state.details} of ${total})`, ads);
     }
+    if (state.captcha) return result('needs_user', CAPTCHA_MESSAGE, ads);
     if (state.anyOk) {
       const searched = uniq(plan.map((s) => s.q)).join(', ');
       return result('empty', `No TikTok ads point to ${domain} (searched: ${searched})`, []);

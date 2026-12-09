@@ -95,6 +95,18 @@ test('matching XHR gets a per-instance send and posts the response', () => {
   assert.equal(messages.length, 1);
 });
 
+test('TikTok captcha request (captcha/get) is captured', () => {
+  const { FakeXHR, messages } = load();
+  const xhr = new FakeXHR();
+  xhr.open('GET', 'https://verification-sg.tiktok.com/captcha/get?lang=en&mode=3d');
+  xhr.send();
+  xhr.status = 200;
+  xhr.responseText = '{"data":{}}';
+  xhr.fire('load');
+  assert.equal(messages.length, 1);
+  assert.match(messages[0].url, /verification-sg\.tiktok\.com\/captcha\/get/);
+});
+
 test('mon.tiktokv.com is skipped entirely (XHR and fetch)', async () => {
   const sentinel = { sentinel: true };
   const { sandbox, FakeXHR, fetchCalls, messages } = load(() => sentinel);
