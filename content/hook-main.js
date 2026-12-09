@@ -26,7 +26,8 @@
   function matches(url) {
     if (typeof url !== 'string' || !url) return false;
     if (SKIP_HOST_RE.test(url)) return false;
-    return url.indexOf('/api/graphql/') !== -1 || url.indexOf('/api/v1/') !== -1;
+    // /captcha/get: TikTok's captcha (verification-*.tiktok.com), the signal for "solve the captcha".
+    return url.indexOf('/api/graphql/') !== -1 || url.indexOf('/api/v1/') !== -1 || url.indexOf('/captcha/get') !== -1;
   }
 
   function fetchUrl(input) {

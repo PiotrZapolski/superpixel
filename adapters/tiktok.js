@@ -13,7 +13,10 @@ const BASE = 'https://library.tiktok.com';
 const DAY_MS = 86400000;
 const RATE_LIMIT_STATUS = new Set([403, 421, 429]);
 const RATE_LIMIT_TEXT = /system busy|limit exceed/i;
-// TikTok's bot check: the search answers HTTP 200 with an empty body and the page shows a captcha.
+// TikTok's bot check: the search answers HTTP 200 with an empty body (the same as "no results", #71)
+// and the page loads a captcha from verification-*.tiktok.com/captcha/get. That captcha request
+// (captured by content/hook-main.js) is the signal; an empty body alone stays "no results".
+const CAPTCHA_URL_RE = /^https:\/\/verification[a-z0-9-]*\.tiktok\.com\/captcha\/get(?:[?#]|$)/i;
 const CAPTCHA_MESSAGE = 'TikTok shows a captcha, open the link, solve it and scan again';
 const ID_KEYS = ['id', 'ad_id', 'item_id'];
 const AD_HINT_KEYS = [
@@ -140,12 +143,6 @@ function parseBody(body) {
   return { json: null, text };
 }
 
-/** True for a missing or whitespace-only response body. */
-function isBlankBody(body) {
-  if (body === null || body === undefined) return true;
-  return typeof body === 'string' && body.trim() === '';
-}
-
 /** True when a JSON response carries a rate-limit style message or code. */
 function jsonRateLimited(json) {
   if (!isObj(json)) return false;
@@ -210,6 +207,7 @@ export function normalizeTiktokItem(o) {
 export function parseTiktokSearch(body) {
   const { json, text } = parseBody(body);
   if (json === null) {
+    if (!text.trim()) return { ads: [], rateLimited: false, ok: true };
     return { ads: [], rateLimited: RATE_LIMIT_TEXT.test(text), ok: false };
   }
   if (jsonRateLimited(json)) return { ads: [], rateLimited: true, ok: false };
@@ -431,17 +429,13 @@ export async function search(seeds, ctx) {
       const cap = await captureOnce('Search', ctx.capture, url, { platform: 'tiktok', waitMs: 8000 });
       let parsedAny = false;
       let count = 0;
+      let found = 0;
       for (const p of cap.payloads || []) {
         if (!p || !String(p.url || '').includes('/api/v1/search')) continue;
         state.sawSearchPayload = true;
         if (RATE_LIMIT_STATUS.has(Number(p.status))) { state.rateLimited = true; continue; }
         const r = parseTiktokSearch(p.body);
         if (r.rateLimited) { state.rateLimited = true; continue; }
-        if (!r.ok && Number(p.status) === 200 && isBlankBody(p.body)) {
-          state.captcha = true;
-          log('warn', 'TikTok search answered with an empty body (captcha shown)');
-          continue;
-        }
         if (!r.ok) {
           const len = p.body == null ? -1 : (typeof p.body === 'string' ? p.body.length : String(p.body).length);
           let up = '';
@@ -451,7 +445,13 @@ export async function search(seeds, ctx) {
         }
         parsedAny = true;
         state.anyOk = true;
+        found += r.ads.length;
         for (const ad of r.ads) { if (!state.raw.has(ad.id)) count += 1; addRaw({ ...ad, viaName }); }
+      }
+      // The page asked for a captcha and this search brought no ads: TikTok blocked it.
+      if (!found && (cap.payloads || []).some((p) => p && CAPTCHA_URL_RE.test(String(p.url || '')))) {
+        state.captcha = true;
+        log('warn', 'TikTok search blocked by a captcha');
       }
       if (!parsedAny && !state.rateLimited && !state.captcha && budget > 0 && typeof ctx.captureDom === 'function') {
         budget -= 1;

@@ -87,6 +87,14 @@ test('parseTiktokSearch: empty list is ok, garbage is not', () => {
   assert.equal(html.rateLimited, false);
 });
 
+test('parseTiktokSearch: empty body (0 bytes) is ok with no ads', () => {
+  const r = parseTiktokSearch('');
+  assert.equal(r.ok, true);
+  assert.equal(r.rateLimited, false);
+  assert.deepEqual(r.ads, []);
+  assert.equal(parseTiktokSearch(null).ok, true);
+});
+
 test('parseTiktokDetail finds the external landing and advertiser info', () => {
   const d = parseTiktokDetail(fixture('tiktok-detail.json'));
   assert.equal(d.ok, true);
@@ -179,6 +187,20 @@ test('search() maps rate limit status without throwing', async () => {
   assert.equal(res.status, 'rate_limited');
 });
 
+test('search() returns empty (not changed) when all search payloads are 0 bytes (HTTP 200)', async () => {
+  const logs = [];
+  const ctx = {
+    settings: { tiktokRegions: [], tiktokDetails: 0 },
+    log: (level, msg) => logs.push({ level, msg }),
+    async capture() {
+      return { payloads: [{ url: 'https://library.tiktok.com/api/v1/search?region=all', status: 200, body: '' }] };
+    },
+  };
+  const res = await search({ domain: 'sawasdeethaispa.co.nz', brand: 'Thai Massage' }, ctx);
+  assert.equal(res.status, 'empty');
+  assert.equal(logs.filter((l) => l.level === 'warn').length, 0, 'no warn for empty body');
+});
+
 test('search() reports changed when payloads are unparseable and emits a diagnostic warn', async () => {
   const logs = [];
   const ctx = {
@@ -200,13 +222,16 @@ test('search() reports changed when payloads are unparseable and emits a diagnos
 
 // ---- cross-platform advertiser names (seeds.advertiserNames) ----
 
-test('search() maps an empty 200 search body (captcha) to needs_user and stops searching', async () => {
+test('search() maps an empty 200 search body plus a captcha request to needs_user and stops searching', async () => {
   let captures = 0;
   const ctx = {
     settings: { tiktokRegions: ['DE', 'FR'], tiktokDetails: 0 },
     async capture() {
       captures += 1;
-      return { payloads: [{ url: 'https://library.tiktok.com/api/v1/search?region=all', status: 200, body: '' }] };
+      return { payloads: [
+        { url: 'https://library.tiktok.com/api/v1/search?region=all', status: 200, body: '' },
+        { url: 'https://verification-sg.tiktok.com/captcha/get?lang=en&mode=3d', status: 200, body: '{"data":{}}' },
+      ] };
     },
     async captureDom() {
       throw new Error('no DOM fallback behind a captcha');
@@ -217,6 +242,21 @@ test('search() maps an empty 200 search body (captcha) to needs_user and stops s
   assert.match(res.message, /captcha/);
   assert.equal(captures, 1);
   assert.match(res.deepLinks[0].url, /library\.tiktok\.com\/ads/);
+});
+
+test('search() keeps ads and ok when a captcha request comes with real search results', async () => {
+  const ctx = {
+    settings: { tiktokRegions: [], tiktokDetails: 0 },
+    async capture() {
+      return { payloads: [
+        { url: 'https://library.tiktok.com/api/v1/search?region=all', status: 200, body: fixture('tiktok-search-a.json') },
+        { url: 'https://verification-sg.tiktok.com/captcha/get?lang=en', status: 200, body: '{}' },
+      ] };
+    },
+  };
+  const res = await search({ domain: 'decathlon.com', brand: 'Decathlon' }, ctx);
+  // Ads were found (none point to the domain without detail pages): a real result, not a captcha.
+  assert.equal(res.status, 'empty');
 });
 
 test('searchPlan: keyword brand, then up to 2 advertiser names and the brand as query_type 2, max 4', () => {
