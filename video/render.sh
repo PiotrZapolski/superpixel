@@ -1,21 +1,25 @@
 #!/bin/sh
-# Renders the Superpixel explainer on the Hetzner box inside throwaway containers.
+# Renders the Superpixel explainer on the render host (mac-agents) inside throwaway containers.
 # Never run this on a laptop. Copy the project first (without node_modules / out):
-#   rsync -a --delete --exclude node_modules --exclude out video/ hetzner-backup:/opt/superpixel-video/remotion/
-# Then on the server, from /opt/superpixel-video/remotion:
+#   rsync -a --delete --exclude node_modules --exclude out video/ mac-agents:superpixel/superpixel-video/remotion/
+# Then on that host, from ~/superpixel/superpixel-video/remotion:
 #   sh render.sh install     # npm install into the mounted dir (node_modules cached there)
 #   sh render.sh soundtrack  # public/soundtrack.mp3 from ../audio/music.mp3
 #   sh render.sh typecheck | stills | frames 120 300 ... | video
-#   sh export-web.sh         # web encodes + posters into /opt/superpixel-video/out/web
-# Output lands in /opt/superpixel-video/out.
+#   sh export-web.sh         # web encodes + posters into $VIDEO_DIR/out/web
+# Output lands in $VIDEO_DIR/out.
+# Settings (env): VIDEO_DIR (default ~/superpixel/superpixel-video), RENDER_IMAGE, RENDER_LIMITS.
+# The old Hetzner setup:
+#   VIDEO_DIR=/opt/superpixel-video RENDER_LIMITS="--cgroup-parent=ci.slice --cpus=6 --memory=8g" sh render.sh
 set -eu
 
 MODE="${1:-video}"
-APP=/opt/superpixel-video/remotion
-OUT=/opt/superpixel-video/out
-AUDIO=/opt/superpixel-video/audio
-IMAGE=justrank-video-remotion:base
-LIMITS="--cgroup-parent=ci.slice --cpus=6 --memory=8g"
+VIDEO_DIR="${VIDEO_DIR:-$HOME/superpixel/superpixel-video}"
+APP=$VIDEO_DIR/remotion
+OUT=$VIDEO_DIR/out
+AUDIO=$VIDEO_DIR/audio
+IMAGE="${RENDER_IMAGE:-justrank-video-remotion:base}"
+LIMITS="${RENDER_LIMITS:---cpus=6 --memory=8g}"
 
 mkdir -p "$OUT"
 
