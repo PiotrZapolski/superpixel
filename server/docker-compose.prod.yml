@@ -6,4 +6,5 @@ services:
 networks:
   caddy:
     external: true
-    name: zoyeai_sail
+    # The Caddy network of the host: zoyeai_sail on the main box, portals on nbg1-2 (server/.env).
+    name: ${SUPERPIXEL_CADDY_NET:-zoyeai_sail}

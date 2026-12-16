@@ -1,0 +1,7 @@
+# Host override for nbg1-2 only (issue #74): the log service is the only container of this project
+# there and stays under 128 MB, swap included. remote-deploy.sh adds this file when server/.env has
+# SUPERPIXEL_COMPOSE_EXTRA=docker-compose.nbg1-2.yml; the main box never loads it.
+services:
+  app:
+    mem_limit: 128m
+    memswap_limit: 128m

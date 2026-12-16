@@ -5,6 +5,14 @@
 # It fetches origin/master, and rebuilds the container only when server/ changed
 # or the container is not running and healthy.
 #
+# Host settings in server/.env (or the environment of the run), empty on the main box, which therefore
+# deploys exactly as before:
+#   SUPERPIXEL_COMPOSE_EXTRA  extra compose file in server/ (nbg1-2: docker-compose.nbg1-2.yml)
+#   BUILD_SLICE               build the image with docker build --cgroup-parent=<slice> (compose has
+#                             no cgroup parent for builds), then compose up --no-build
+# .git/indexnow-off skips IndexNow (a new server before the switch). When /etc/portal-backup.d exists,
+# the backup hook is linked there as superpixel.sh.
+#
 # Everything lives in main() so bash parses the whole script before running it;
 # git reset below may rewrite this very file mid-run.
 set -euo pipefail
@@ -29,6 +37,9 @@ main() {
     # previous script, so the next timer tick catches up. One attempt, never fails the deploy.
     notify_indexnow() {
         local marker="$repo/.git/indexnow-site" site
+        if [ -e "$repo/.git/indexnow-off" ]; then
+            return 0
+        fi
         site=$(git -C "$repo" rev-parse HEAD:server/site) || return 0
         if [ "$(cat "$marker" 2>/dev/null)" = "$site" ]; then
             return 0
@@ -56,7 +67,42 @@ main() {
         exit 1
     fi
 
-    docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+    if [ -d /etc/portal-backup.d ]; then
+        ln -sfn "$repo/server/deploy/backup-hook.sh" /etc/portal-backup.d/superpixel.sh
+    fi
+
+    # A host setting: the run's environment first, else the last KEY= line of .env (read, never sourced).
+    host_setting() {
+        local value=${!1:-}
+        if [ -z "$value" ]; then
+            value=$(grep -E "^$1=" .env | tail -n 1 | cut -d= -f2- || true)
+        fi
+        echo "$value"
+    }
+
+    local compose=(docker compose -f docker-compose.yml -f docker-compose.prod.yml)
+    local extra slice
+    extra=$(host_setting SUPERPIXEL_COMPOSE_EXTRA)
+    if [ -n "$extra" ]; then
+        if ! [[ "$extra" =~ ^[A-Za-z0-9._-]+\.yml$ ]] || [ ! -f "$extra" ]; then
+            echo "ERROR: SUPERPIXEL_COMPOSE_EXTRA=$extra is no compose file in server/" >&2
+            exit 1
+        fi
+        compose+=(-f "$extra")
+    fi
+    slice=$(host_setting BUILD_SLICE)
+    if [ -n "$slice" ]; then
+        if ! [[ "$slice" =~ ^[A-Za-z0-9_.@-]+\.slice$ ]]; then
+            echo "ERROR: BUILD_SLICE=$slice is no systemd slice name" >&2
+            exit 1
+        fi
+        local image
+        image=$("${compose[@]}" config --images)
+        DOCKER_BUILDKIT=1 docker build --cgroup-parent="$slice" -t "$image" .
+        "${compose[@]}" up -d --no-build
+    else
+        "${compose[@]}" up -d --build
+    fi
 
     local status=unknown
     for _ in $(seq 1 15); do
