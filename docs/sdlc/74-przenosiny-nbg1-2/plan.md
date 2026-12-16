@@ -26,12 +26,12 @@ Spec: [spec.md](spec.md) (inwentarz, różnice wobec 7native, scalanie danych).
 
 ## Kroki w repo
 
-- [ ] 1. Testy, które dziś padają: `test_migrate.py` (kopia spójna, `stats` równe po kopii, `export`
+- [x] 1. Testy, które dziś padają: `test_migrate.py` (kopia spójna, `stats` równe po kopii, `export`
       po `M0`, `import` idempotentny, `missing` = 0 po imporcie i > 0 przed), `test_app.py`
       (nagłówek originu, `after_id`), `test_triage.py` (`--url` na atrapie HTTP z dwiema stronami).
-- [ ] 2. Kod wg tabeli. Wykonawca: subagent Opus [opus: migracja danych prod], effort high
+- [x] 2. Kod wg tabeli. Wykonawca: subagent Opus [opus: migracja danych prod], effort high
       [effort: migracja danych prod bez utraty wierszy]; brief wskazuje intent, spec i ten plan.
-- [ ] 3. Testy przez `heavy` (sekcja Testy), review diffu względem spec. PR zostaje draftem: plan
+- [x] 3. Testy przez `heavy` (sekcja Testy), review diffu względem spec. PR zostaje draftem: plan
       zatwierdza orkiestrator przenosin, on robi merge w kroku roota 1.
 - [x] 4. Draft PR w base_portal_wp z blokiem Caddy: PiotrZapolski/base_portal_wp#174.
 
@@ -208,10 +208,12 @@ superpixel w configu S, klucza migracji, katalogów `/opt/superpixel-*`. Issue z
 
 - `heavy python3 -m unittest discover -s server -p 'test_*.py' -v` (job `server` w CI).
 - `heavy docker run --rm -v "$PWD":/w -w /w koalaman/shellcheck:v0.10.0 -x server/deploy/*.sh tests/deploy/*.sh`
-- `heavy docker build --platform linux/arm64 -t superpixel-log:arm64-test server`
+- Build arm64: job CI `server-image-arm64` na `ubuntu-24.04-arm` (build, `/healthz` z nagłówkiem
+  originu, `migrate.py stats`); `heavy docker build --platform linux/arm64` na S pada (`exec format
+  error`, brak qemu).
 - `heavy bash tests/deploy/migrate-test.sh`: `sync`, `counts`, `tail`, `verify`, `rollback` na dwóch
   lokalnych kontenerach (SSH podmienione na lokalne wywołanie), także `sync` po `MOVED` bez `FORCE`.
-- actionlint: nie dotyczy (bez zmian w `.github`).
+- `actionlint .github/workflows/full-tests.yml`.
 
 ## Ryzyka
 
@@ -239,4 +241,14 @@ Od metody 7native#75 (szczegóły i powody w spec, "Co różni się od 7native")
 4. Build poza compose (`docker build --cgroup-parent`), bo compose nie przekazuje `cgroup_parent`.
 5. Próba generalna dochodzi jako osobny krok (7) z zapisem testowym i ponowną kopią.
 
-Od tego planu po implementacji: uzupełnia review diffu.
+Od tego planu po implementacji (review diffu, head 5acc52f):
+
+1. Build arm64 sprawdza CI na runnerze `ubuntu-24.04-arm` (darmowy w repo publicznym), nie `heavy`:
+   S to x86 bez qemu, a do starego Maca (arm64) sesja nie ma klucza SSH.
+2. `migrate.py restore` podmienia bazę N w miejscu (API backup), także pod działającą aplikacją;
+   `sync` odmawia już przy istniejącym pliku M0 (nie tylko po `MOVED`) bez `FORCE=1`.
+3. `rollback` usuwa plik `MOVED`; `triage.py --url` kończy się kodem 1 przy błędzie API.
+4. Cztery opcje hosta czytane najpierw ze środowiska, potem z ostatniej linii `server/.env`
+   (bez `source`); hook kopii wypisuje też ścieżkę `server/.env` dla restic.
+5. Skrypty renderu (`video/`, `store/`) domyślnie na `mac-agents`; stary układ na Hetznerze przez
+   zmienne `HOST`, `REMOTE_DIR`, `VIDEO_DIR`, `RENDER_LIMITS`.
