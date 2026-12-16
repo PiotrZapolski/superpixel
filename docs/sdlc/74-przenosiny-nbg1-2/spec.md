@@ -12,13 +12,38 @@ dziś (python:3.12-alpine, multi-arch, build natywnie na N). Dane w SQLite na wo
 `server_superpixel_data` na N. Deploy: timer `superpixel-deploy.timer` na N (jak dziś na S), S nie
 deployuje. Zachowanie API i strony bez zmian.
 
+### Inwentarz (z repo; czego repo nie mówi, sprawdza krok roota 0)
+
+| Rzecz | Dziś (S) | Po przenosinach |
+|---|---|---|
+| Usługa produkcyjna | kontener `superpixel-log` (`server/app.py`): strona superpixel.run (`server/site`), `POST /v1/logs` (log zdarzeń wtyczki), `GET /v1/logs` (odczyt z tokenem), `/healthz` | to samo na N, obraz arm64 |
+| Blok Caddy | `server/deploy/Caddyfile.snippet` w Caddy S, sieć `zoyeai_sail` | blok w `nbg1-2.Caddyfile` (base_portal_wp PR #174), sieć `portals` |
+| Deploy | `superpixel-deploy.timer` co 2 min, `remote-deploy.sh` (pull `master`, compose) | ten sam timer na N; na S wyłączony |
+| Env | `server/.env`: klucz ingest (publiczny), token odczytu (sekret) | kopia `migrate.sh copy-env` (600, skrót sha256) + `SUPERPIXEL_ORIGIN`, `SUPERPIXEL_CADDY_NET`, `BUILD_SLICE`, `SUPERPIXEL_COMPOSE_EXTRA` |
+| Crony, scheduler, worker | brak cronów i kolejek; retencja (30 dni, 200 000 wierszy) w procesie aplikacji, przy zapisie najwyżej co 10 min | tak samo; po przełączeniu działa tylko na stronie, która przyjmuje zapisy, S zatrzymany w kroku 10 |
+| Poczta, webhooki | brak | brak |
+| Integracje | IndexNow po deployu (`indexnow.py`); zadanie OS id 3 (triage, 08:45 UTC) przez `docker exec superpixel-log` | IndexNow tylko z N po przełączeniu (`.git/indexnow-off` do tego czasu); triage przez `triage.py --url` (HTTP, token) |
+| Certyfikat | Let's Encrypt w Caddy S, Cloudflare proxied | kopia certyfikatu z Caddy S do Caddy N przed merge bloku |
+| Kopie | brak kopii bazy w repo (do sprawdzenia w kroku 0) | restic `portal-backup` na N, hook `/etc/portal-backup.d/superpixel.sh` |
+| Uptime | superpixel.run nie jest w uptime robocie OS | bez zmian (nowe alerty tylko na prośbę Piotra); sonda co 1 s w czasie przenosin |
+| Materiał roboczy | `/opt/superpixel-store` (10 MB, grafiki sklepu), `/opt/superpixel-video` (0,9 GB, render wideo), `/opt/superpixel-e2e` (0,7 GB, wyniki e2e) | nie serwis: patrz niżej |
+
+Materiał roboczy nie idzie na N (serwer portali, 25 GB wolne). Propozycja: `superpixel-store` i
+`superpixel-video` przenieść na drugi host agentów (stary Mac, `mac-agents`): rendery i media robi
+się tylko tam (reguła przydziału zasobów), a skrypty `video/` i `store/` dostają host przez zmienną.
+`superpixel-e2e` to wyniki testów do odtworzenia: archiwum na Storage Box i usunięcie z S. Oba
+archiwa z sumą sha256, usunięcie z S dopiero po 2026-12-23.
+
 ### Co różni się od 7native#75 i dlaczego
 
 | Element 7native | Tutaj | Powód |
 |---|---|---|
-| Runner GitHub Actions na N, deploy włączany zmienną repo | Timer pull na N (`remote-deploy.sh`), włączany instalacją timera, wyłączany na S `systemctl disable --now` | Repo jest publiczne: self-hosted runner na repo publicznym wykona kod z PR z forka na serwerze portali. Deploy pull już dziś jest "osobnym deployem na serwerze docelowym" i nie potrzebuje żadnych poświadczeń. |
-| Zamrożenie zapisów (503 z `Retry-After`) | Brak zamrożenia; dociągnięcie ogona po przełączeniu | Wtyczka nie ponawia wysyłki: 503 = utracona partia. Zapisy to wyłącznie dopisywanie wierszy (bez UPDATE), więc oba serwery mogą przyjmować zapisy naraz, a różnicę da się scalić bez konfliktów. |
-| Zrzut MySQL | Kopia SQLite przez API backup (`sqlite3.Connection.backup`) w kontenerze | Spójna kopia bez zatrzymania aplikacji. |
+| Runner GitHub Actions na N (`7native-nbg1-2`), deploy włączany zmienną repo `DEPLOY_NBG1_2` (brak / both / only) | Timer pull na N (`remote-deploy.sh`); "both" = timer włączony na S i N, "only" = timer S wyłączony | 7native jest prywatne, superpixel publiczne, a fork PR bez zgody uruchamia workflow każdy, kto ma już zmergowany PR (`approval_policy: first_time_contributors`). Runner z dockerem na N (serwer kilku portali) = root dla obcego kodu. Deploy pull już dziś jest osobnym deployem na serwerze docelowym, bez poświadczeń. |
+| Zamrożenie zapisów flagą w Caddyfile (503 na zapisy) | Brak zamrożenia; oba originy przyjmują zapisy, ogon S scalany na N po przełączeniu | Co dzieje się z zapisem: wtyczka (`background/remote-log.js`) wysyła partię raz i przy każdej odpowiedzi innej niż 2xx ją porzuca, bez ponowienia. 503 = utracone wpisy. Zapisy to wyłącznie dopisywanie wierszy, więc scalenie po krotce kanonicznej jest bezkonfliktowe. `migrate.sh freeze` tylko to wypisuje i kończy się kodem 2. |
+| Zrzut MySQL z sumami tabel | Kopia SQLite przez API backup w kontenerze, `counts` = liczba, max id, sha256 wierszy kanonicznych | Spójna kopia bez zatrzymania aplikacji. |
+| rsync plików | nie dotyczy | Serwis nie ma plików poza bazą i `.env`. |
+| `build.slice` i `--cgroup-parent` | to samo, `BUILD_SLICE=build.slice` w env timera N; build poza compose (`docker build`, potem `compose up --no-build`) | Compose nie ma `cgroup_parent` dla builda. Na S bez `BUILD_SLICE` zachowanie jak dziś. |
+| Limity RAM | `docker-compose.nbg1-2.yml`: `mem_limit` 128 MB (jedyny kontener, razem pod 200 MB), włączany `SUPERPIXEL_COMPOSE_EXTRA` | Na S bez zmian. |
 
 Odrzucone także: przekierowanie zapisów S do N przez Caddy S w czasie przełączenia (N przyjmuje
 80/443 tylko od Cloudflare, `cf-origin-lock`, a obejście blokady to nowa dziura).
@@ -34,6 +59,14 @@ Wiersz kanoniczny = krotka `(received_at, install, version, scan_id, domain, t, 
 - `import`: JSON Lines ze stdin, w jednej transakcji, pomija wiersz, którego krotka kanoniczna już
   jest w bazie (ponowienie bezpieczne). Wypisuje `inserted`, `skipped`.
 - `missing`: JSON Lines ze stdin, wypisuje liczbę wierszy, których krotki nie ma w bazie (bez zapisu).
+
+Komendy roota (`server/deploy/migrate.sh` na S, nazwy jak we wzorcu): `preflight`, `copy-env`,
+`sync` (kopia S -> N, atomowa podmiana bazy N; po `$MOVED` tylko z `FORCE=1`), `counts`, `tail`,
+`verify`, `freeze` (wyjaśnienie, kod 2), `rollback`.
+
+Próba generalna na N przed przełączeniem: `sync`, zapis testowy `POST /v1/logs` przez
+`--resolve superpixel.run:443:127.0.0.1` z `install: migration-rehearsal`, `counts`, odczyt przez
+API; potem `FORCE=1 sync` jeszcze raz, więc wiersze próby znikają, a `M0` jest świeże.
 
 Przebieg: kopia S -> N przed przełączeniem (zapamiętane `M0` = max id kopii, bramka: `stats` kopii
 na N = `stats --after-id 0` S z chwili kopii). Po przełączeniu i 15 min bez nowych wierszy na S:
@@ -92,5 +125,6 @@ całej bazy, bo N ma już własne nowe wiersze.
 - Dane: brak danych osobowych (serwis nie zapisuje IP). Migracja bez zmiany schematu, zgodna wstecz.
   Retencja bez zmian. Stary wolumen trzymany 7 dni.
 - Pieniądze i ceny: nie dotyczy.
-- Klienci: nie dotyczy (brak wysyłki, publikacji). Zmiana infrastruktury z wyraźnej decyzji Piotra
-  (second_brain#424), więc merge po zielonym CI wg reguły merge.
+- Klienci: nie dotyczy (brak wysyłki, publikacji). PR zostaje draftem, plan zatwierdza orkiestrator
+  przenosin; kod nie zmienia zachowania S, dopóki na hoście nie ma `BUILD_SLICE`,
+  `SUPERPIXEL_COMPOSE_EXTRA` i `SUPERPIXEL_ORIGIN`.

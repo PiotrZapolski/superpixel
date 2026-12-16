@@ -32,7 +32,7 @@ superpixel.run (kontener `superpixel-log`, obraz z `server/`, ok. 6 MB RAM, SQLi
   tylko do odczytu (nagłówek originu na `/healthz`, stronicowanie `after_id` w `GET /v1/logs`)
   służą sondzie i triage.
 - Nie zmieniamy pasa CI ani kolejki (repo publiczne, merge po zielonym CI).
-- Nie stawiamy runnera GitHub Actions dla tego repo (powód w spec).
+- Nie stawiamy runnera GitHub Actions dla tego repo: repo jest publiczne (powód i zamiennik w spec).
 - Katalogi robocze renderów (`/opt/superpixel-store`, `/opt/superpixel-video`,
   `/opt/superpixel-e2e`) nie jadą na nbg1-2: to nie jest część serwisu, rendery należą do starego
   Maca (tabela przydziału zasobów). Archiwizujemy je i przestawiamy skrypty, nic więcej.
