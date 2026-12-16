@@ -4,15 +4,25 @@ Run inside the log container:
 
     python triage.py [--hours 26] [--db /data/logs.db]
 
+or from anywhere against the read API (the token comes from the environment and is
+never printed; pages with after_id, so the report does not depend on which server
+holds the database):
+
+    SUPERPIXEL_READ_TOKEN=... python triage.py --url https://superpixel.run [--hours 26]
+
 Prints a header, a summary of repeated messages (digits folded to '#'), adapter
 finish statuses per platform, and the raw entries grouped by scan. Python stdlib only.
 """
 
 import argparse
+import json
 import os
 import re
 import sqlite3
 import sys
+import urllib.error
+import urllib.request
+from urllib.parse import urlencode
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 
@@ -22,6 +32,8 @@ DEFAULT_DB = os.environ.get("SUPERPIXEL_DB", "/data/logs.db")
 # scans to a user); only the smoke test sends a fixed marker, which is left out of the digest.
 EXCLUDED_INSTALLS = ("claude-smoke",)
 MAX_DOMAINS = 5
+PAGE_SIZE = 2000  # the API's MAX_LIMIT
+URL_TIMEOUT = 30
 DIGITS_RE = re.compile(r"\d+")
 FINISH_RE = re.compile(r"^Adapter finish: ([a-z_]+)")
 
@@ -47,6 +59,44 @@ def load_entries(db_path, since):
     finally:
         db.close()
     return [dict(r) for r in rows]
+
+
+class ReadError(Exception):
+    pass
+
+
+def fetch_entries(base_url, since, token):
+    """All entries since `since` from GET /v1/logs, paged forward by after_id.
+
+    Errors carry no request headers, so the token never reaches the output.
+    """
+    if not token:
+        raise ReadError("SUPERPIXEL_READ_TOKEN is not set")
+    entries, after_id = [], 0
+    while True:
+        query = urlencode({"since": since, "after_id": after_id, "limit": PAGE_SIZE})
+        req = urllib.request.Request(
+            base_url.rstrip("/") + "/v1/logs?" + query, headers={"Authorization": "Bearer " + token}
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=URL_TIMEOUT) as resp:
+                page = json.load(resp)["entries"]
+            if not isinstance(page, list):
+                raise TypeError("entries is not a list")
+        except urllib.error.HTTPError as e:
+            raise ReadError(f"HTTP {e.code}")
+        except urllib.error.URLError as e:
+            raise ReadError(str(e.reason))
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            raise ReadError(f"bad response ({type(e).__name__})")
+        for e in page:
+            if not isinstance(e, dict) or not isinstance(e.get("id"), int) or e["id"] <= after_id:
+                raise ReadError("ids do not increase between pages")
+            after_id = e["id"]
+            if e.get("install") not in EXCLUDED_INSTALLS:
+                entries.append(e)
+        if len(page) < PAGE_SIZE:
+            return entries
 
 
 def fold(msg):
@@ -138,11 +188,22 @@ def main(argv=None, now=None, out=None):
     parser = argparse.ArgumentParser(description="Plain-text digest of recent superpixel log entries.")
     parser.add_argument("--hours", type=float, default=DEFAULT_HOURS, help="window size (default 26)")
     parser.add_argument("--db", default=DEFAULT_DB, help="SQLite path (default /data/logs.db)")
+    parser.add_argument(
+        "--url", help="read GET /v1/logs at this base URL instead of --db (token: SUPERPIXEL_READ_TOKEN)"
+    )
     args = parser.parse_args(argv)
     out = out or sys.stdout
     now = now or datetime.now(timezone.utc)
     since = iso(now - timedelta(hours=args.hours))
     until = iso(now)
+    if args.url:
+        try:
+            entries = fetch_entries(args.url, since, os.environ.get("SUPERPIXEL_READ_TOKEN", ""))
+        except ReadError as e:
+            out.write(f"superpixel triage: cannot read {args.url}: {e}\n")
+            return 1
+        out.write(render(entries, since, until, args.hours))
+        return 0
     try:
         entries = load_entries(args.db, since)
     except sqlite3.Error as e:
