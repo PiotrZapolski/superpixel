@@ -58,3 +58,27 @@ jobs:
 
       - name: Server unit tests
         run: python -m unittest discover -s server -p 'test_*.py' -v
+
+  # Obraz serwera na arm64 (nbg1-2 to aarch64, issue #74). Runner arm64 jest darmowy w repo publicznym.
+  server-image-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Build image
+        run: docker build -t superpixel-log:arm64 server/
+
+      # Bez .env: puste klucze tylko blokuja zapis i odczyt, /healthz dziala.
+      - name: Smoke
+        run: |
+          docker run --rm superpixel-log:arm64 python -c "import platform, sqlite3; m = platform.machine(); print(m, sqlite3.sqlite_version); assert m == 'aarch64'"
+          docker run -d --name sp-smoke -e SUPERPIXEL_ORIGIN=ci superpixel-log:arm64
+          for _ in $(seq 1 40); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' sp-smoke)" = healthy ] && break
+            sleep 1
+          done
+          docker exec sp-smoke python -c "import urllib.request as u; r = u.urlopen('http://127.0.0.1:8000/healthz', timeout=2); o = r.headers['X-Superpixel-Origin']; print(r.status, o); assert o == 'ci'"
+          docker exec sp-smoke python migrate.py stats
+          docker rm -f sp-smoke

@@ -86,8 +86,13 @@ class Store:
                 (self.max_rows,),
             )
 
-    def query(self, since=None, min_level=None, src=None, install=None, domain=None, limit=DEFAULT_LIMIT):
+    def query(self, since=None, min_level=None, src=None, install=None, domain=None, limit=DEFAULT_LIMIT,
+              after_id=None):
+        """The newest `limit` matching rows in id order, or with after_id the oldest rows above it."""
         where, args = [], []
+        if after_id is not None:
+            where.append("id > ?")
+            args.append(after_id)
         if since:
             where.append("received_at >= ?")
             args.append(since)
@@ -102,11 +107,12 @@ class Store:
         sql = "SELECT id, received_at, install, version, scan_id, domain, t, level, src, msg FROM entries"
         if where:
             sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY id DESC LIMIT ?"
+        sql += " ORDER BY id %s LIMIT ?" % ("ASC" if after_id is not None else "DESC")
         args.append(limit)
         with self.lock:
             rows = self.db.execute(sql, args).fetchall()
-        return [dict(r) for r in reversed(rows)]
+        rows = [dict(r) for r in rows]
+        return rows if after_id is not None else rows[::-1]
 
     def close(self):
         with self.lock:
@@ -340,10 +346,15 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- routes ---------------------------------------------------------
 
+    def healthz(self):
+        # The origin header lets the move probe count which server answered.
+        origin = self.server.app.origin
+        self.send(200, "ok", "text/plain", headers={"X-Superpixel-Origin": origin} if origin else None)
+
     def do_GET(self):
         url = urlsplit(self.path)
         if url.path == "/healthz":
-            return self.send(200, "ok", "text/plain")
+            return self.healthz()
         if url.path == "/v1/logs":
             return self.read_logs(url.query)
         if self.serve_static(url.path):
@@ -353,7 +364,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         url = urlsplit(self.path)
         if url.path == "/healthz":
-            return self.send(200, "ok", "text/plain")
+            return self.healthz()
         if self.serve_static(url.path):
             return
         self.error(404, "not found")
@@ -474,29 +485,41 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 raise BadRequest("limit must be an integer")
             limit = max(1, min(limit, MAX_LIMIT))
+            after_id = None
+            if "after_id" in q:
+                if not q["after_id"].isdigit() or not q["after_id"].isascii():
+                    raise BadRequest("after_id must be a non-negative integer")
+                after_id = int(q["after_id"])
         except BadRequest as e:
             return self.error(400, str(e))
         entries = app.store.query(
             since=since, min_level=level, src=q.get("src"),
-            install=q.get("install"), domain=q.get("domain"), limit=limit,
+            install=q.get("install"), domain=q.get("domain"), limit=limit, after_id=after_id,
         )
         self.send(200, {"entries": entries})
 
 
 class App:
-    def __init__(self, store, ingest_key, read_token, rate_limit, site_dir=None):
+    def __init__(self, store, ingest_key, read_token, rate_limit, site_dir=None, origin=""):
         self.site_dir = site_dir
+        self.origin = origin or ""
         self.store = store
         self.ingest_key = ingest_key or ""
         self.read_token = read_token or ""
         self.limiter = RateLimiter(rate_limit)
 
 
-def make_server(db_path, ingest_key, read_token, port=8000, host="0.0.0.0", rate_limit=30, site_dir=None):
-    """Build (but do not start) the HTTP server. Port 0 picks a free port."""
+def make_server(db_path, ingest_key, read_token, port=8000, host="0.0.0.0", rate_limit=30, site_dir=None,
+                origin=None):
+    """Build (but do not start) the HTTP server. Port 0 picks a free port.
+
+    origin defaults to SUPERPIXEL_ORIGIN; empty means no X-Superpixel-Origin header.
+    """
+    if origin is None:
+        origin = os.environ.get("SUPERPIXEL_ORIGIN", "")
     server = ThreadingHTTPServer((host, port), Handler)
     server.daemon_threads = True
-    server.app = App(Store(db_path), ingest_key, read_token, rate_limit, site_dir)
+    server.app = App(Store(db_path), ingest_key, read_token, rate_limit, site_dir, origin)
     return server
 
 

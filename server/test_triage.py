@@ -1,10 +1,16 @@
 import io
+import json
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -12,13 +18,14 @@ import app  # noqa: E402
 import triage  # noqa: E402
 
 NOW = datetime(2026, 10, 5, 12, 0, 0, tzinfo=timezone.utc)
+TOKEN = "read-token-secret-123"
 
 
 def at(hours_ago):
     return app.iso(NOW - timedelta(hours=hours_ago))
 
 
-class TriageTest(unittest.TestCase):
+class TriageCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.db = os.path.join(self.tmp, "logs.db")
@@ -44,6 +51,8 @@ class TriageTest(unittest.TestCase):
         self.assertEqual(code, 0)
         return out.getvalue()
 
+
+class TriageTest(TriageCase):
     def test_empty_window_prints_no_entries(self):
         self.add(30, "old", "old.com", "info", "scan", "too old")
         text = self.run_triage()
@@ -97,6 +106,91 @@ class TriageTest(unittest.TestCase):
         text = self.run_triage()
         self.assertIn("    7  [bing] WARN: HTTP # #", text)
         self.assertIn("domains: d0.com, d1.com, d2.com, d3.com, d4.com +2 more;", text)
+
+
+class FakeLogApi(BaseHTTPRequestHandler):
+    """GET /v1/logs like app.py with after_id: rows of one SQLite file, id > after_id, ascending."""
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        q = {k: v[-1] for k, v in parse_qs(url.query).items()}
+        self.server.requests.append(q)
+        if self.headers.get("Authorization") != "Bearer " + self.server.token:
+            return self.reply(401, {"error": "unauthorized"})
+        db = sqlite3.connect(self.server.db)
+        db.row_factory = sqlite3.Row
+        rows = db.execute(
+            "SELECT * FROM entries WHERE id > ? AND received_at >= ? ORDER BY id LIMIT ?",
+            (int(q["after_id"]), app.parse_since(q["since"]), int(q["limit"])),
+        ).fetchall()
+        db.close()
+        self.reply(200, {"entries": [dict(r) for r in rows]})
+
+    def reply(self, status, body):
+        raw = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def log_message(self, *args):
+        pass
+
+
+class TriageUrlTest(TriageCase):
+    def setUp(self):
+        super().setUp()
+        self.api = ThreadingHTTPServer(("127.0.0.1", 0), FakeLogApi)
+        self.api.db, self.api.token, self.api.requests = self.db, TOKEN, []
+        threading.Thread(target=self.api.serve_forever, daemon=True).start()
+        self.url = "http://127.0.0.1:%d/" % self.api.server_address[1]
+
+    def tearDown(self):
+        self.api.shutdown()
+        self.api.server_close()
+        super().tearDown()
+
+    def run_url(self, token=TOKEN, url=None):
+        out = io.StringIO()
+        env = {k: v for k, v in os.environ.items() if k != "SUPERPIXEL_READ_TOKEN"}
+        if token is not None:
+            env["SUPERPIXEL_READ_TOKEN"] = token
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(triage, "PAGE_SIZE", 2):
+            code = triage.main(["--url", url or self.url, "--hours", "26"], now=NOW, out=out)
+        return code, out.getvalue()
+
+    def test_url_pages_with_after_id_and_matches_db_report(self):
+        self.add(3, "s1", "a.com", "warn", "snap", "HTTP 429 x")
+        self.add(2, "s1", "a.com", "info", "snap", "Adapter finish: ok, 1 ads, 1 requests, 5ms")
+        self.add(1.5, "s9", "smoke.com", "error", "meta", "smoke only", install="claude-smoke")
+        self.add(1, "s2", "b.com", "info", "meta", "Adapter finish: changed, 0 ads, 1 requests, 9ms")
+        self.add(40, "s0", "old.com", "info", "meta", "too old")
+
+        code, text = self.run_url()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(text, self.run_triage("--hours", "26"))
+        self.assertEqual([r["after_id"] for r in self.api.requests], ["0", "2", "4"])
+        self.assertEqual({r["limit"] for r in self.api.requests}, {"2"})
+        self.assertEqual({r["since"] for r in self.api.requests}, {at(26)})
+        self.assertNotIn(TOKEN, text)
+
+    def test_url_failures_exit_1_without_printing_the_token(self):
+        self.add(1, "s1", "a.com", "info", "meta", "x")
+        cases = [
+            ("no token in env", None, None),
+            ("wrong token", "wrong-token-456", None),
+            ("server down", TOKEN, "http://127.0.0.1:9/"),
+        ]
+        for name, token, url in cases:
+            with self.subTest(name):
+                code, text = self.run_url(token=token, url=url)
+                self.assertEqual(code, 1)
+                self.assertIn("cannot read", text)
+                self.assertNotIn(TOKEN, text)
+                if token:
+                    self.assertNotIn(token, text)
 
 
 if __name__ == "__main__":

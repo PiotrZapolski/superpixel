@@ -16,7 +16,8 @@ warnings here, and the developer reads them back with a secret token. Python 3.1
 
 ### `GET /healthz`
 
-200 `ok` (text/plain).
+200 `ok` (text/plain). When `SUPERPIXEL_ORIGIN` is set, the response carries
+`X-Superpixel-Origin: <value>`, so a probe can tell which box answered (during the move to nbg1-2).
 
 ### `POST /v1/logs`
 
@@ -60,8 +61,11 @@ Optional query params:
 | `install` | exact match                                          |
 | `domain`  | exact match on the scan domain                       |
 | `limit`   | default 200, max 2000                                |
+| `after_id`| integer, returns rows with `id > after_id` (paging)  |
 
-Returns the latest `limit` matching rows, ordered oldest to newest:
+Returns the latest `limit` matching rows, ordered oldest to newest. With `after_id` it returns the
+first `limit` rows after that id instead (ascending), so a reader pages forward by passing the last
+id it got. A non-integer `after_id` is 400.
 
 ```json
 {"entries": [{"id": 1, "received_at": "2026-10-05T12:00:00.000Z", "install": "...",
@@ -86,11 +90,14 @@ curl -s -H "Authorization: Bearer $SUPERPIXEL_READ_TOKEN" 'https://superpixel.ru
 ```
 
 Triage digest (summary of repeated messages, adapter finish statuses per platform, raw entries per
-scan; excludes install `claude-smoke`), run on the prod box:
+scan; excludes install `claude-smoke`). From anywhere, over the API (token from the env, never
+printed; pages with `after_id`; exit 1 when the API fails):
 
 ```sh
-docker exec superpixel-log python triage.py --hours 26
+SUPERPIXEL_READ_TOKEN=... python3 server/triage.py --url https://superpixel.run --hours 26
 ```
+
+On the box that runs the container: `docker exec superpixel-log python triage.py --hours 26`.
 
 ## Tests
 
@@ -107,8 +114,22 @@ running and healthy. It then waits for the container to report healthy.
   `sitemap.xml` URL in one POST to `api.indexnow.org`. One attempt per version of `server/site/`
   (marker `.git/indexnow-site`); a failure only logs a warning. The HTTP status is in the journal.
   Send again by hand: `docker exec superpixel-log python indexnow.py`
+  The file `.git/indexnow-off` turns this off (nbg1-2 before the switch).
+- Backup hook: when `/etc/portal-backup.d` exists, the script links
+  `/etc/portal-backup.d/superpixel.sh` to `server/deploy/backup-hook.sh`, which writes a consistent
+  `backup.db` next to `logs.db` on the volume and prints the paths for restic (`backup.db`, `.env`).
 - Logs: `journalctl -u superpixel-deploy -n 50`
 - Manual deploy: `systemctl start superpixel-deploy`
+
+Host settings, read from the environment first, then from `server/.env` (never sourced). All empty
+on the main box, which keeps today's behaviour:
+
+| key | effect |
+|---|---|
+| `SUPERPIXEL_ORIGIN` | value of `X-Superpixel-Origin` on `/healthz` (`main`, `nbg1-2`) |
+| `SUPERPIXEL_CADDY_NET` | external network of the host's Caddy (default `zoyeai_sail`; nbg1-2: `portals`) |
+| `BUILD_SLICE` | `*.slice`: the image is built with `docker build --cgroup-parent`, then `compose up --no-build` |
+| `SUPERPIXEL_COMPOSE_EXTRA` | extra compose file in `server/` (nbg1-2: `docker-compose.nbg1-2.yml`, 128 MB RAM) |
 
 ### One-time server setup (as root on 65.108.140.190)
 
@@ -124,3 +145,34 @@ running and healthy. It then waits for the container to report healthy.
    ```
 
 5. First deploy: `systemctl start superpixel-deploy`.
+
+### nbg1-2 (issue #74)
+
+The second box (Hetzner nbg1-2, 162.55.187.39, aarch64) runs the same timer and script. The steps,
+gates and rollback are in `docs/sdlc/74-przenosiny-nbg1-2/plan.md`; in short:
+
+1. Clone into `/var/www/superpixel` and `touch .git/indexnow-off` (only the box that serves
+   superpixel.run pings IndexNow; remove the file after the switch).
+2. On the main box: `server/deploy/migrate.sh preflight`, then `copy-env` (copies `.env` with mode
+   600 and adds the four host settings above; prints only sha256, never the values).
+3. `migrate.sh sync` copies a consistent snapshot of the database to the nbg1-2 volume and writes the
+   cutoff id M0 to `/root/superpixel-migration.M0`. Install and start the timer on nbg1-2.
+4. Add the `superpixel.run` block to the nbg1-2 Caddy, switch DNS, watch with
+   `server/deploy/probe.sh` (one request per second, summary of statuses, origins and errors).
+5. `migrate.sh tail` merges rows the main box got after M0, `verify` checks nothing is missing,
+   `counts` compares both sides.
+
+`migrate.sh` commands (run as root on the main box; `TARGET`, `SSH_KEY` and the rest in its header):
+
+| command | what it does |
+|---|---|
+| `preflight` | SSH, arch, git HEAD, health and free RAM on both boxes, `.env` hashes |
+| `copy-env` | `.env` to nbg1-2 (refuses to overwrite a different one unless `FORCE=1`, which keeps `.env.before-move`) |
+| `sync` | snapshot to nbg1-2, swapped in atomically (backup API into a live database); refuses after M0 or `MOVED` unless `FORCE=1`, which drops rows written on nbg1-2 |
+| `counts` | rows up to M0 on both sides (count, max id, sha256 of canonical rows) |
+| `tail` | rows after M0 from main to nbg1-2, duplicates skipped by the canonical tuple |
+| `verify` | every row of the main box in the window is on nbg1-2 |
+| `rollback` | rows after M0 from nbg1-2 back to main, removes `MOVED` |
+| `freeze` | explains why there is no write freeze, exits 2 |
+
+Test: `bash tests/deploy/migrate-test.sh` (two local containers stand in for both boxes).

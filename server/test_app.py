@@ -194,6 +194,29 @@ class IngestAndReadTests(ServerTestCase):
         ids = [e["id"] for e in data["entries"]]
         self.assertEqual(ids, sorted(ids))
 
+    def test_after_id_pages_forward_in_ascending_order(self):
+        entries = [{"level": "info", "src": "x", "msg": str(i)} for i in range(5)]
+        self.assertEqual(self.post(payload(entries))[0], 204)
+        _, data = self.get_logs("?limit=100")
+        ids = [e["id"] for e in data["entries"]]
+        cases = [
+            ("?after_id=0&limit=2", ["0", "1"]),
+            ("?after_id=%d&limit=2" % ids[1], ["2", "3"]),
+            ("?after_id=%d&limit=2" % ids[3], ["4"]),
+            ("?after_id=%d" % ids[4], []),
+            ("?after_id=0&limit=2&since=2999-01-01T00:00:00Z", []),
+        ]
+        for query, want in cases:
+            with self.subTest(query=query):
+                status, data = self.get_logs(query)
+                self.assertEqual(status, 200)
+                self.assertEqual([e["msg"] for e in data["entries"]], want)
+
+    def test_bad_after_id_is_400(self):
+        for value in ("x", "-1", "1.5"):
+            with self.subTest(value=value):
+                self.assertEqual(self.get_logs("?after_id=" + value)[0], 400)
+
     def test_since_filter(self):
         self.assertEqual(self.post(payload())[0], 204)
         _, data = self.get_logs("?since=2000-01-01T00:00:00Z")
@@ -214,6 +237,40 @@ class IngestAndReadTests(ServerTestCase):
         self.assertEqual(self.post(payload(), ip="203.0.113.7")[0], 429)
         # A different client is not affected.
         self.assertEqual(self.post(payload(), ip="203.0.113.8")[0], 204)
+
+
+class OriginHeaderTests(unittest.TestCase):
+    """X-Superpixel-Origin on /healthz tells the move probe which server answered."""
+
+    def test_origin_header_only_when_env_is_set(self):
+        cases = [("nbg1-2", "nbg1-2"), ("main", "main"), ("", None), (None, None)]
+        for value, want in cases:
+            env = {k: v for k, v in os.environ.items() if k != "SUPERPIXEL_ORIGIN"}
+            if value is not None:
+                env["SUPERPIXEL_ORIGIN"] = value
+            with self.subTest(env=value), mock.patch.dict(os.environ, env, clear=True):
+                tmp = tempfile.mkdtemp()
+                server = app.make_server(os.path.join(tmp, "logs.db"), INGEST_KEY, READ_TOKEN, port=0, host="127.0.0.1")
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                try:
+                    for method, body in (("GET", b"ok"), ("HEAD", b"")):
+                        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+                        conn.request(method, "/healthz")
+                        resp = conn.getresponse()
+                        self.assertEqual((resp.status, resp.read()), (200, body))
+                        self.assertEqual(resp.getheader("X-Superpixel-Origin"), want)
+                        conn.close()
+                    conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+                    conn.request("GET", "/nope")
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertIsNone(resp.getheader("X-Superpixel-Origin"))
+                    conn.close()
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    server.app.store.close()
+                    shutil.rmtree(tmp, ignore_errors=True)
 
 
 class EmptyReadTokenTests(ServerTestCase):
